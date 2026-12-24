@@ -4,16 +4,10 @@ on:
   workflow_dispatch:
     inputs:
       runner:
-        description: "Máy macOS (macos-15 là mặc định; macos-latest hiện trỏ tới macos-26)"
+        description: "Máy macOS"
         type: choice
         default: macos-15
-        options:
-          - macos-15
-          - macos-latest
-          - macos-26
-          - xcode-27
-          - macos-15-intel
-          - macos-26-intel
+        options: [macos-15, macos-latest, macos-26]
 
 permissions:
   contents: read
@@ -24,93 +18,46 @@ concurrency:
 
 jobs:
   build:
-    runs-on: ${{ github.event.inputs.runner || 'macos-15' }}
-    timeout-minutes: 45
-
+    runs-on: ${{ inputs.runner }}
+    timeout-minutes: 15
     steps:
-      - name: Checkout source
-        uses: actions/checkout@v4
-        with:
-          ref: ${{ github.ref_name }}
+      - uses: actions/checkout@v4
 
-      - name: Prepare source
+      - name: Build IPA
         shell: bash
         run: |
           set -euo pipefail
-          # Có HanziTap*.zip thì giải nén, không thì dùng file sẵn trong repo
           Z=$(find . -maxdepth 3 -type f -iname 'hanzitap*.zip' -not -path './.git/*' -print -quit)
           if [ -n "$Z" ]; then
-            echo "Dùng source zip: $Z"
-            rm -rf Sources project.yml _src
-            mkdir _src
-            unzip -o -q "$Z" -x '__MACOSX/*' '*/__MACOSX/*' '.github/*' '*/.github/*' -d _src
-            P=$(find _src -type f -name project.yml -print -quit)
-            test -n "$P" || { echo "Zip không có project.yml"; exit 1; }
-            cp -R "$(dirname "$P")"/. .
-            rm -rf _src
+            unzip -o -q "$Z" 'Sources/*' -d .
           fi
-          for f in project.yml Sources/App.swift Sources/words.json; do
-            test -f "$f" || { echo "Thiếu file: $f"; exit 1; }
-          done
-          python3 -m json.tool Sources/words.json > /dev/null
 
-      - name: Install XcodeGen
-        shell: bash
-        run: command -v xcodegen >/dev/null 2>&1 || brew install xcodegen
+          APP=Payload/HanziTap.app
+          mkdir -p "$APP"
+          xcrun -sdk iphoneos swiftc -target arm64-apple-ios16.0 \
+            -parse-as-library -O -wmo Sources/*.swift -o "$APP/HanziTap"
+          cp Sources/words.json "$APP/"
 
-      - name: Generate Xcode project
-        run: xcodegen generate
-
-      - name: Build unsigned IPA
-        shell: bash
-        run: |
-          set -euo pipefail
-          xcodebuild -version
-          xcodebuild \
-            -project HanziTap.xcodeproj \
-            -scheme HanziTap \
-            -configuration Release \
-            -sdk iphoneos \
-            -destination 'generic/platform=iOS' \
-            -derivedDataPath build \
-            CODE_SIGNING_ALLOWED=NO \
-            CODE_SIGNING_REQUIRED=NO \
-            CODE_SIGN_IDENTITY="" \
-            clean build 2>&1 | tee build.log
-
-          APP='build/Build/Products/Release-iphoneos/HanziTap.app'
-          test -d "$APP" || { echo "Không thấy HanziTap.app"; exit 1; }
-          rm -rf Payload HanziTap.ipa
-          mkdir Payload
-          cp -R "$APP" Payload/
-          strip -S -x Payload/HanziTap.app/HanziTap || true
-          /usr/bin/ditto -c -k --sequesterRsrc --keepParent Payload HanziTap.ipa
-
-      - name: Verify IPA
-        shell: bash
-        run: |
-          set -euo pipefail
-          unzip -tq HanziTap.ipa
-          LIST=$(unzip -l HanziTap.ipa)
-          for f in HanziTap Info.plist words.json; do
-            echo "$LIST" | grep "Payload/HanziTap.app/$f\$" > /dev/null || { echo "IPA thiếu $f"; exit 1; }
-          done
+          cat > info.json <<'EOF'
           {
-            echo '## HanziTap.ipa'
-            echo "- Kích thước: $(stat -f%z HanziTap.ipa) byte"
-            echo "- SHA-256: $(shasum -a 256 HanziTap.ipa | cut -d' ' -f1)"
-          } >> "$GITHUB_STEP_SUMMARY"
+            "CFBundleExecutable": "HanziTap",
+            "CFBundleIdentifier": "com.hanzitap.HanziTap",
+            "CFBundleName": "HanziTap",
+            "CFBundlePackageType": "APPL",
+            "CFBundleShortVersionString": "1.0",
+            "CFBundleVersion": "1",
+            "CFBundleSupportedPlatforms": ["iPhoneOS"],
+            "MinimumOSVersion": "16.0",
+            "LSRequiresIPhoneOS": true,
+            "UIDeviceFamily": [1],
+            "UILaunchScreen": {},
+            "UISupportedInterfaceOrientations": ["UIInterfaceOrientationPortrait"]
+          }
+          EOF
+          plutil -convert binary1 info.json -o "$APP/Info.plist"
+          zip -qr HanziTap.ipa Payload
 
-      - name: Show build errors
-        if: failure()
-        shell: bash
-        run: |
-          test -f build.log || exit 0
-          grep -E 'error:' build.log | sort -u | head -15 |
-          while IFS= read -r line; do echo "::error::$line"; done || true
-
-      - name: Upload IPA
-        uses: actions/upload-artifact@v7
+      - uses: actions/upload-artifact@v7
         with:
           path: HanziTap.ipa
           archive: false
