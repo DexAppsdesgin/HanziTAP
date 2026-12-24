@@ -1,37 +1,117 @@
 name: Build IPA
+
 on:
   workflow_dispatch:
     inputs:
-      os:
-        description: Chọn máy macOS
+      runner:
+        description: "Máy macOS (macos-15 là mặc định; macos-latest hiện trỏ tới macos-26)"
         type: choice
-        options: [macos-latest, macos-26, macos-15]
-        default: macos-latest
-      xcode:
-        description: Chọn Xcode (16 chỉ dùng với macos-15)
-        type: choice
-        options: [latest-stable, latest, "26", "16"]
-        default: latest-stable
+        default: macos-15
+        options:
+          - macos-15
+          - macos-latest
+          - macos-26
+          - xcode-27
+          - macos-15-intel
+          - macos-26-intel
+
+permissions:
+  contents: read
+
+concurrency:
+  group: build-ipa
+  cancel-in-progress: true
+
 jobs:
   build:
-    runs-on: ${{ inputs.os }}
+    runs-on: ${{ github.event.inputs.runner || 'macos-15' }}
+    timeout-minutes: 45
+
     steps:
-      - uses: actions/checkout@v4
-      - uses: maxim-lobanov/setup-xcode@v1
+      - name: Checkout source
+        uses: actions/checkout@v4
         with:
-          xcode-version: ${{ inputs.xcode }}
-      - run: xcodebuild -version
-      - run: brew install xcodegen && xcodegen generate
-      - run: >
-          xcodebuild -project HanziTap.xcodeproj -scheme HanziTap
-          -configuration Release -sdk iphoneos
-          -destination 'generic/platform=iOS'
-          -derivedDataPath build CODE_SIGNING_ALLOWED=NO build
-      - run: |
+          ref: ${{ github.ref_name }}
+
+      - name: Prepare source
+        shell: bash
+        run: |
+          set -euo pipefail
+          # Có HanziTap*.zip thì giải nén, không thì dùng file sẵn trong repo
+          Z=$(find . -maxdepth 3 -type f -iname 'hanzitap*.zip' -not -path './.git/*' -print -quit)
+          if [ -n "$Z" ]; then
+            echo "Dùng source zip: $Z"
+            rm -rf Sources project.yml _src
+            mkdir _src
+            unzip -o -q "$Z" -x '__MACOSX/*' '*/__MACOSX/*' '.github/*' '*/.github/*' -d _src
+            P=$(find _src -type f -name project.yml -print -quit)
+            test -n "$P" || { echo "Zip không có project.yml"; exit 1; }
+            cp -R "$(dirname "$P")"/. .
+            rm -rf _src
+          fi
+          for f in project.yml Sources/App.swift Sources/words.json; do
+            test -f "$f" || { echo "Thiếu file: $f"; exit 1; }
+          done
+          python3 -m json.tool Sources/words.json > /dev/null
+
+      - name: Install XcodeGen
+        shell: bash
+        run: command -v xcodegen >/dev/null 2>&1 || brew install xcodegen
+
+      - name: Generate Xcode project
+        run: xcodegen generate
+
+      - name: Build unsigned IPA
+        shell: bash
+        run: |
+          set -euo pipefail
+          xcodebuild -version
+          xcodebuild \
+            -project HanziTap.xcodeproj \
+            -scheme HanziTap \
+            -configuration Release \
+            -sdk iphoneos \
+            -destination 'generic/platform=iOS' \
+            -derivedDataPath build \
+            CODE_SIGNING_ALLOWED=NO \
+            CODE_SIGNING_REQUIRED=NO \
+            CODE_SIGN_IDENTITY="" \
+            clean build 2>&1 | tee build.log
+
+          APP='build/Build/Products/Release-iphoneos/HanziTap.app'
+          test -d "$APP" || { echo "Không thấy HanziTap.app"; exit 1; }
+          rm -rf Payload HanziTap.ipa
           mkdir Payload
-          cp -R build/Build/Products/Release-iphoneos/HanziTap.app Payload/
-          zip -qr HanziTap.ipa Payload
-      - uses: actions/upload-artifact@v4
+          cp -R "$APP" Payload/
+          strip -S -x Payload/HanziTap.app/HanziTap || true
+          /usr/bin/ditto -c -k --sequesterRsrc --keepParent Payload HanziTap.ipa
+
+      - name: Verify IPA
+        shell: bash
+        run: |
+          set -euo pipefail
+          unzip -tq HanziTap.ipa
+          LIST=$(unzip -l HanziTap.ipa)
+          for f in HanziTap Info.plist words.json; do
+            echo "$LIST" | grep "Payload/HanziTap.app/$f\$" > /dev/null || { echo "IPA thiếu $f"; exit 1; }
+          done
+          {
+            echo '## HanziTap.ipa'
+            echo "- Kích thước: $(stat -f%z HanziTap.ipa) byte"
+            echo "- SHA-256: $(shasum -a 256 HanziTap.ipa | cut -d' ' -f1)"
+          } >> "$GITHUB_STEP_SUMMARY"
+
+      - name: Show build errors
+        if: failure()
+        shell: bash
+        run: |
+          test -f build.log || exit 0
+          grep -E 'error:' build.log | sort -u | head -15 |
+          while IFS= read -r line; do echo "::error::$line"; done || true
+
+      - name: Upload IPA
+        uses: actions/upload-artifact@v7
         with:
-          name: HanziTap-ipa-${{ inputs.os }}
           path: HanziTap.ipa
+          archive: false
+          if-no-files-found: error
